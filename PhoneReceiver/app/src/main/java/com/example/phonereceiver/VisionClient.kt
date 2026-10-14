@@ -6,6 +6,8 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 
+class VisionResult(val text: String, val bytesUp: Int, val bytesDown: Int)
+
 object VisionClient {
     // Fast and cheap. Swap to "claude-sonnet-5-5" for better accuracy.
     private const val MODEL = "claude-haiku-5-5"
@@ -17,7 +19,7 @@ object VisionClient {
             "what it is, key details, and any text you can read. " +
             "If the image is unclear, say so briefly."
 
-    fun describe(jpeg: ByteArray): String {
+    fun describe(jpeg: ByteArray): VisionResult {
         val key = BuildConfig.ANTHROPIC_API_KEY
         if (key.isBlank()) throw IllegalStateException("No API key in local.properties")
 
@@ -35,6 +37,7 @@ object VisionClient {
             .put("messages", JSONArray().put(JSONObject()
                 .put("role", "user")
                 .put("content", JSONArray().put(image).put(text))))
+        val payload = body.toString().toByteArray()
 
         val conn = (URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -45,7 +48,7 @@ object VisionClient {
             setRequestProperty("anthropic-version", "2023-06-01")
             setRequestProperty("content-type", "application/json")
         }
-        conn.outputStream.use { it.write(body.toString().toByteArray()) }
+        conn.outputStream.use { it.write(payload) }
 
         val code = conn.responseCode
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -61,6 +64,6 @@ object VisionClient {
             val block = content.getJSONObject(i)
             if (block.optString("type") == "text") sb.append(block.getString("text"))
         }
-        return sb.toString().trim()
+        return VisionResult(sb.toString().trim(), payload.size, resp.toByteArray().size)
     }
 }

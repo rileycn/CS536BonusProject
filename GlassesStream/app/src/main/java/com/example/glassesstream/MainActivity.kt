@@ -1,11 +1,14 @@
 package com.example.glassesstream
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
+import android.net.wifi.WifiManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.KeyEvent
@@ -21,32 +24,21 @@ import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.concurrent.Executors
-import kotlin.concurrent.thread
-import android.content.Context
-import android.net.wifi.WifiManager
-import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+
 
 class MainActivity : AppCompatActivity() {
 
-    private fun gatewayIp(): String? {
-        return try {
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-            @Suppress("DEPRECATION")
-            val gw = wm.dhcpInfo.gateway
-            if (gw == 0) null
-            else InetAddress.getByAddress(
-                ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(gw).array()
-            ).hostAddress
-        } catch (e: Exception) { null }
-    }
-
     companion object {
-        const val PHONE_IP = "192.168.220.225"  // <-- CHANGE to the IP shown in the phone app
+        const val PHONE_IP = "192.168.220.225"  // fallback if gateway auto-discovery fails
         const val PORT = 5000
         const val MIN_FRAME_MS = 66L            // ~15 fps cap
     }
@@ -63,18 +55,19 @@ class MainActivity : AppCompatActivity() {
     private var frames = 0
     private var lastFpsTs = System.currentTimeMillis()
 
+
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        title = TextView(this).apply { textSize = 26f; setTextColor(Color.YELLOW) }
+        title = TextView(this).apply { textSize = 26f; setTextColor(Color.YELLOW); text = "Tap to search" }
         body = TextView(this).apply { textSize = 18f; setTextColor(Color.WHITE); setPadding(0, 8, 0, 8) }
         status = TextView(this).apply { textSize = 12f; setTextColor(Color.GRAY); text = "Starting..." }
-        title.text = "Tap to search"
 
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)   // black = transparent on a see-through display
+            setBackgroundColor(Color.BLACK)
             setPadding(24, 16, 24, 16)
             addView(title); addView(body); addView(status)
         })
@@ -89,40 +82,59 @@ class MainActivity : AppCompatActivity() {
         if (r.firstOrNull() == PackageManager.PERMISSION_GRANTED) startCamera()
     }
 
-    // Tap on the touchpad, or Enter/D-pad center, triggers a search
+    // ---- input: touchpad tap, Enter/D-pad, or INMO left single-click (314) ----
     override fun onTouchEvent(e: MotionEvent): Boolean {
         if (e.action == MotionEvent.ACTION_UP) { triggerSearch(); return true }
         return super.onTouchEvent(e)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_ENTER ||
-            keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
-            keyCode == 314 /* INMO left single click */) {
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == 314) {
             triggerSearch(); return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
-
     private fun triggerSearch() {
-        val now = System.currentTimeMillis()
-        if (now - lastTap < 1500) return
-        lastTap = now
-        thread {
-            try {
-                val o = out ?: return@thread
-                synchronized(writeLock) { o.writeByte(1); o.flush() }
-            } catch (e: Exception) { Log.e("Glasses", "trigger failed", e) }
-        }
+        val ts = SystemClock.elapsedRealtime()          // tap time, glasses clock
+        if (ts - lastTap < 1500) return
+        lastTap = ts
+        thread { send { it.writeByte(1); it.writeLong(ts) } }
     }
 
-    private fun showResult(text: String) {
+    /** Generic small-message sender (shares the lock with the frame writer). */
+    private fun send(block: (DataOutputStream) -> Unit) {
+        val o = out ?: return
+        try {
+            synchronized(writeLock) { block(o); o.flush() }
+        } catch (e: Exception) { Log.e("Glasses", "send failed", e) }
+    }
+
+    /** Returns the glasses-clock time at which the text was actually put on screen. */
+    private fun showResult(text: String): Long {
         val lines = text.trim().split("\n", limit = 2)
+        val latch = CountDownLatch(1)
+        var shown = SystemClock.elapsedRealtime()
         runOnUiThread {
             title.text = lines[0]
             body.text = lines.getOrElse(1) { "" }
+            shown = SystemClock.elapsedRealtime()
+            latch.countDown()
         }
+        latch.await(1, TimeUnit.SECONDS)
+        return shown
+    }
+
+    private fun gatewayIp(): String? {
+        return try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val gw = wm.dhcpInfo.gateway
+            if (gw == 0) null
+            else InetAddress.getByAddress(
+                ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(gw).array()
+            ).hostAddress
+        } catch (e: Exception) { null }
     }
 
     private fun startCamera() {
@@ -147,27 +159,59 @@ class MainActivity : AppCompatActivity() {
     private fun ensureConnected(): Boolean {
         if (out != null) return true
         return try {
+            val ip = gatewayIp() ?: PHONE_IP
             val s = Socket()
             s.tcpNoDelay = true
-            val ip = gatewayIp() ?: PHONE_IP
             s.connect(InetSocketAddress(ip, PORT), 2000)
             socket = s
             out = DataOutputStream(s.getOutputStream().buffered(64 * 1024))
             runOnUiThread { status.text = "Connected to $ip" }
 
-
-            // Reader: results coming back from the phone
+            // Reader: results and pongs coming back from the phone
             thread(name = "result-in") {
                 try {
-                    val inp = DataInputStream(s.getInputStream())
+                    val inp = DataInputStream(s.getInputStream().buffered(8192))
                     while (true) {
-                        val n = inp.readInt()
-                        if (n <= 0 || n > 100_000) break
-                        val b = ByteArray(n)
-                        inp.readFully(b)
-                        showResult(String(b))
+                        when (inp.readByte().toInt()) {
+                            0 -> {
+                                val isFinal = inp.readBoolean()
+                                val id = inp.readInt()
+                                val tapTs = inp.readLong()
+                                val n = inp.readInt()
+                                if (n < 0 || n > 100_000) return@thread
+                                val b = ByteArray(n)
+                                inp.readFully(b)
+                                val shown = showResult(String(b))
+                                if (isFinal) send {
+                                    it.writeByte(3); it.writeInt(id); it.writeLong(tapTs); it.writeLong(shown)
+                                }
+                            }
+                            1 -> {
+                                val seq = inp.readInt()
+                                val ts = inp.readLong()
+                                val rtt = SystemClock.elapsedRealtime() - ts   // same clock, no skew
+                                send { it.writeByte(4); it.writeInt(seq); it.writeInt(rtt.toInt()) }
+                            }
+                            else -> return@thread
+                        }
                     }
-                } catch (_: Exception) {}
+                } catch (_: Exception) {
+                } finally {
+                    // phone went away: force a clean reconnect
+                    if (socket === s) {
+                        try { s.close() } catch (_: Exception) {}
+                        out = null; socket = null
+                    }
+                }
+            }
+
+            // Ping once per second for RTT
+            thread(name = "ping") {
+                var seq = 0
+                while (socket === s) {
+                    send { it.writeByte(2); it.writeInt(seq++); it.writeLong(SystemClock.elapsedRealtime()) }
+                    try { Thread.sleep(1000) } catch (_: InterruptedException) { return@thread }
+                }
             }
             true
         } catch (e: Exception) {
@@ -196,8 +240,8 @@ class MainActivity : AppCompatActivity() {
 
             synchronized(writeLock) {
                 out!!.apply {
-                    writeByte(0)                          // message type: frame
-                    writeLong(System.currentTimeMillis()) // capture timestamp
+                    writeByte(0)
+                    writeLong(System.currentTimeMillis())
                     writeInt(jpeg.size)
                     write(jpeg)
                     flush()
