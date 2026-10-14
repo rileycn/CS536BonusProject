@@ -1,6 +1,7 @@
 package com.example.phonereceiver
 
 import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
@@ -10,9 +11,11 @@ class Frame(val captureTs: Long, val recvTs: Long, val jpeg: ByteArray)
 
 class FrameServer(
     private val onFrame: (Frame) -> Unit,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    private val onTrigger: () -> Unit
 ) {
     val latest = AtomicReference<Frame?>(null)
+    @Volatile private var glassesOut: DataOutputStream? = null
     @Volatile private var running = false
     private var tcp: ServerSocket? = null
     private var http: ServerSocket? = null
@@ -41,27 +44,46 @@ class FrameServer(
         }
     }
 
+    /** Sends "title\nbody" text to the glasses. Safe to call from any thread. */
+    fun sendToGlasses(text: String) {
+        val o = glassesOut ?: return
+        try {
+            val b = text.toByteArray()
+            synchronized(o) { o.writeInt(b.size); o.write(b); o.flush() }
+        } catch (_: Exception) {}
+    }
+
     private fun handleGlasses(s: Socket) {
         s.tcpNoDelay = true
         val inp = DataInputStream(s.getInputStream().buffered(64 * 1024))
+        glassesOut = DataOutputStream(s.getOutputStream())
         try {
             while (running) {
-                val ts = inp.readLong()
-                val len = inp.readInt()
-                if (len <= 0 || len > 5_000_000) break
-                val buf = ByteArray(len)
-                inp.readFully(buf)
-                val f = Frame(ts, System.currentTimeMillis(), buf)
-                latest.set(f)
-                onFrame(f)
+                when (inp.readByte().toInt()) {
+                    0 -> { // frame
+                        val ts = inp.readLong()
+                        val len = inp.readInt()
+                        if (len <= 0 || len > 5_000_000) return
+                        val buf = ByteArray(len)
+                        inp.readFully(buf)
+                        val f = Frame(ts, System.currentTimeMillis(), buf)
+                        latest.set(f)
+                        onFrame(f)
+                    }
+                    1 -> onTrigger() // tap on the glasses
+                    else -> return
+                }
             }
         } catch (_: Exception) {
-        } finally { s.close() }
+        } finally {
+            glassesOut = null
+            try { s.close() } catch (_: Exception) {}
+        }
     }
 
     private fun serveMjpeg(c: Socket) {
         try {
-            c.getInputStream().bufferedReader().readLine() // consume request line
+            c.getInputStream().bufferedReader().readLine()
             val o = c.getOutputStream()
             o.write(("HTTP/1.1 200 OK\r\n" +
                     "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n" +
