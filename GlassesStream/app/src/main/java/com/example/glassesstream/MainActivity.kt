@@ -34,6 +34,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
+const val ADAPTIVE = true          // set false to get the fixed-quality baseline
 
 class MainActivity : AppCompatActivity() {
 
@@ -47,6 +48,7 @@ class MainActivity : AppCompatActivity() {
     private val writeLock = Any()
     @Volatile private var socket: Socket? = null
     @Volatile private var out: DataOutputStream? = null
+    @Volatile private var jpegQuality = 70
     private lateinit var status: TextView
     private lateinit var title: TextView
     private lateinit var body: TextView
@@ -190,6 +192,13 @@ class MainActivity : AppCompatActivity() {
                                 val seq = inp.readInt()
                                 val ts = inp.readLong()
                                 val rtt = SystemClock.elapsedRealtime() - ts   // same clock, no skew
+                                if (ADAPTIVE) {
+                                    jpegQuality = when {
+                                        rtt > 150 -> (jpegQuality - 10).coerceAtLeast(40)   // congested: shrink frames
+                                        rtt < 60  -> (jpegQuality + 5).coerceAtMost(80)     // healthy: recover quality
+                                        else      -> jpegQuality
+                                    }
+                                }
                                 send { it.writeByte(4); it.writeInt(seq); it.writeInt(rtt.toInt()) }
                             }
                             else -> return@thread
@@ -235,7 +244,7 @@ class MainActivity : AppCompatActivity() {
                     Matrix().apply { postRotate(rotation.toFloat()) }, true)
             }
             val baos = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 70, baos)
+            bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
             val jpeg = baos.toByteArray()
 
             synchronized(writeLock) {
