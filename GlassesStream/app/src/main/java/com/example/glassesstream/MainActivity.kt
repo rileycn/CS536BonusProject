@@ -33,6 +33,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import java.util.concurrent.Callable
 
 const val ADAPTIVE = true          // set false to get the fixed-quality baseline
 
@@ -40,7 +41,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         const val PHONE_IP = "192.168.220.225"  // fallback if gateway auto-discovery fails
-        const val PORT = 5000
+        const val PORT = 5757
         const val MIN_FRAME_MS = 66L            // ~15 fps cap
     }
 
@@ -57,7 +58,34 @@ class MainActivity : AppCompatActivity() {
     private var frames = 0
     private var lastFpsTs = System.currentTimeMillis()
 
+    @Volatile private var lastPhoneIp: String? = null
 
+    /** Finds the phone by trying the app's port across the local /24. Returns an already-connected socket. */
+    private fun findPhone(): Socket? {
+        lastPhoneIp?.let { ip ->   // fast path: reuse the last known address
+            try { val s = Socket(); s.connect(InetSocketAddress(ip, PORT), 800); return s } catch (_: Exception) {}
+        }
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        @Suppress("DEPRECATION")
+        val me = wm.dhcpInfo.ipAddress
+        if (me == 0) return null
+        val b = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(me).array()
+        val prefix = "${b[0].toInt() and 0xff}.${b[1].toInt() and 0xff}.${b[2].toInt() and 0xff}."
+        val myLast = b[3].toInt() and 0xff
+        val pool = Executors.newFixedThreadPool(64)
+        return try {
+            val tasks = (1..254).filter { it != myLast }.map { n ->
+                Callable<Socket> {
+                    val s = Socket()
+                    try { s.connect(InetSocketAddress(prefix + n, PORT), 400); s }
+                    catch (e: Exception) { try { s.close() } catch (_: Exception) {}; throw e }
+                }
+            }
+            val s = pool.invokeAny(tasks, 5, TimeUnit.SECONDS)
+            lastPhoneIp = s.inetAddress.hostAddress
+            s
+        } catch (e: Exception) { null } finally { pool.shutdownNow() }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -161,10 +189,9 @@ class MainActivity : AppCompatActivity() {
     private fun ensureConnected(): Boolean {
         if (out != null) return true
         return try {
-            val ip = gatewayIp() ?: PHONE_IP
-            val s = Socket()
+            val s = findPhone() ?: throw java.io.IOException("phone not found on this network")
+            val ip = s.inetAddress.hostAddress
             s.tcpNoDelay = true
-            s.connect(InetSocketAddress(ip, PORT), 2000)
             socket = s
             out = DataOutputStream(s.getOutputStream().buffered(64 * 1024))
             runOnUiThread { status.text = "Connected to $ip" }

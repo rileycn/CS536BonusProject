@@ -36,7 +36,7 @@ class FrameServer(
     fun start() {
         running = true
         thread(name = "tcp-in") {
-            tcp = ServerSocket(5000)
+            tcp = ServerSocket(5757)
             while (running) {
                 try {
                     val s = tcp!!.accept()
